@@ -23,12 +23,13 @@
 static volatile sig_atomic_t stopped=0;
 static void stop(int s){(void)s;stopped=1;}
 static io_service_t gpu=0;
-static int64_t getcap(void){
- CFTypeRef v=IORegistryEntryCreateCFProperty(gpu,CFSTR("MaxGPUAbsolutePower"),NULL,0);
+static int64_t read_power(CFStringRef key){
+ CFTypeRef v=IORegistryEntryCreateCFProperty(gpu,key,NULL,0);
  int64_t n=-1;
  if(v){if(CFGetTypeID(v)==CFNumberGetTypeID() && !CFNumberGetValue((CFNumberRef)v,kCFNumberSInt64Type,&n)) n=-1; CFRelease(v);}
  return n;
 }
+static int64_t getcap(void){return read_power(CFSTR("MaxGPUAbsolutePower"));}
 static int valid(int64_t n){return n>=1000 && n<=300000;}
 static int findgpu(void){
  io_iterator_t iter=0; io_service_t s;
@@ -39,15 +40,18 @@ static int findgpu(void){
  }
  IOObjectRelease(iter);return gpu!=0;
 }
-static int setcap(int64_t n){
+static kern_return_t write_target(int64_t n){
  CFNumberRef num=CFNumberCreate(NULL,kCFNumberSInt64Type,&n);
- if(!num)return 0;
+ if(!num)return KERN_RESOURCE_SHORTAGE;
  const void *keys[]={CFSTR("SetMaxGPUAbsolutePower"),CFSTR("AbsoluteTarget")};
  const void *vals[]={kCFBooleanTrue,num};
  CFDictionaryRef d=CFDictionaryCreate(NULL,keys,vals,2,&kCFTypeDictionaryKeyCallBacks,&kCFTypeDictionaryValueCallBacks);
- if(!d){CFRelease(num);return 0;}
+ if(!d){CFRelease(num);return KERN_RESOURCE_SHORTAGE;}
  kern_return_t rc=IORegistryEntrySetCFProperties(gpu,d);CFRelease(d);CFRelease(num);
- if(rc!=KERN_SUCCESS)return 0;
+ return rc;
+}
+static int setcap(int64_t n){
+ if(write_target(n)!=KERN_SUCCESS)return 0;
  for(int i=0;i<20;i++){if(getcap()==n)return 1;usleep(100000);}
  return 0;
 }
@@ -70,9 +74,70 @@ static int restore(int64_t original){
 }
 static void out(const char *s){puts(s);fflush(stdout);}
 static void ok(int64_t n){printf("OK %" PRId64 "\n",n);fflush(stdout);}
+/* Deliberately separate from the GUI protocol: one lower target, no retries.
+ * A successful IOKit write is not evidence that the limit holds under load.
+ * Do not override a driver target that has moved away from our requested value.
+ * Keep a recovery record on uncertainty; reboot rather than guessing a reset.
+ */
+static int probe_budget_ok(void){
+ int64_t max=read_power(CFSTR("GPUMaxPower"));
+ int64_t ppm=read_power(CFSTR("PPMGPUPowerMax"));
+ return valid(max)&&ppm==max;
+}
+static void probe_sample(int seconds){
+ printf("%ds target=%" PRId64 " ppm=%" PRId64 " hardware=%" PRId64 " filtered=%" PRId64 " mW\n",
+        seconds,getcap(),read_power(CFSTR("PPMGPUPowerMax")),
+        read_power(CFSTR("GPUMaxPower")),read_power(CFSTR("FilteredGPUPower")));
+ fflush(stdout);
+}
+static int run_probe(const char *boot,int64_t requested){
+ int64_t before=getcap();
+ if(!probe_budget_ok()||!valid(before)||requested>=before){
+   fprintf(stderr,"Probe refused: use Automatic mode under sustained load; requested target must be lower than current target (%" PRId64 " mW).\n",before);
+   return 1;
+ }
+ printf("One-shot probe: before=%" PRId64 " requested=%" PRId64 " mW. No repeated cap writes.\n",before,requested);
+ probe_sample(-1);
+ if(!write_state(boot,before)){out("ERR cannot save recovery record");return 1;}
+ /* Recheck before writing. If the driver has already dropped below the requested
+    target or system power budget changed, abandon without modifying the GPU. */
+ int64_t latest=getcap();
+ if(stopped||!probe_budget_ok()||!valid(latest)||latest<=requested){
+   if(unlink(STATE)){out("ERR no write made; recovery record could not be removed");return 1;}
+   out("Probe aborted before write: target or system budget changed.");return 1;
+ }
+ kern_return_t kr=write_target(requested);
+ printf("IOKit write result: 0x%08x\n",(unsigned)kr);fflush(stdout);
+ if(kr==KERN_SUCCESS){
+   for(int i=0;i<=10&&!stopped;i++){
+     probe_sample(i*2);
+     if(!probe_budget_ok()){out("System power budget changed; stopping observations.");break;}
+     if(i<10)sleep(2);
+   }
+ }else{
+   out("Driver rejected write; no retry.");
+ }
+ int64_t current=getcap();
+ /* Restore the snapshot only if the driver still reports exactly our target and
+    the system power budget remains unrestricted. Otherwise do not write again. */
+ if(kr==KERN_SUCCESS&&current==requested&&probe_budget_ok()){
+   if(restore(before)){
+     out("Pre-probe snapshot restored and read back. This is not a verified factory reset.");
+     return 0;
+   }
+   out("Snapshot restoration not verified; recovery record retained.");
+ }else{
+   out("Target is no longer the requested value or system budget changed; no restoration write attempted. Recovery record retained.");
+ }
+ out("Stop inference and restart the Mac before further tests; do not treat a dynamic snapshot as a factory reset.");
+ return 1;
+}
 int main(int argc,char **argv){
  int recover=argc==2&&!strcmp(argv[1],"--recover");
- if((argc!=1&&!recover)||geteuid()!=0){out("ERR root session required");return 1;}
+ int probe=argc==3&&!strcmp(argv[1],"--probe");
+ int64_t requested=0;
+ if((argc!=1&&!recover&&!probe)||geteuid()!=0){out("ERR root session required");return 1;}
+ if(probe){char *end=NULL;errno=0;requested=strtoll(argv[2],&end,10);if(errno||end==argv[2]||*end||requested<5000||requested>8000){out("ERR probe range is 5000–8000 mW");return 1;}}
  int fd=open(LOCK,O_CREAT|O_RDWR|O_NOFOLLOW,0600);struct stat st;
  if(fd<0||fstat(fd,&st)||!S_ISREG(st.st_mode)||st.st_uid!=0||(st.st_mode&077)||flock(fd,LOCK_EX|LOCK_NB)){out("ERR another session or unsafe lock");return 1;}
  char boot[128]={0},savedboot[128]={0};size_t len=sizeof boot;int64_t saved=0;
@@ -85,6 +150,7 @@ int main(int argc,char **argv){
  if(!findgpu()||!valid(getcap())){out("ERR AGX GPU or numeric power cap unavailable; no writes performed");return 1;}
  signal(SIGPIPE,SIG_IGN);signal(SIGTERM,stop);signal(SIGINT,stop);signal(SIGHUP,stop);
  if(recover){if(restore(saved)){ok(saved);return 0;}out("ERR recovery failed; record retained");return 1;}
+ if(probe){int result=run_probe(boot,requested);IOObjectRelease(gpu);close(fd);return result;}
  int64_t original=getcap();if(!valid(original)){out("ERR invalid original cap");return 1;}
  printf("READY %" PRId64 "\n",original);fflush(stdout);
  int dirty=0,rc=0;char line[128];size_t pos=0;
