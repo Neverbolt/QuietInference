@@ -1,0 +1,5 @@
+include CHANGELOG.md
+include native/agent.c
+recursive-include scripts *.command
+recursive-include docs *.md
+recursive-include tests *.py

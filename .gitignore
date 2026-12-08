@@ -1,8 +1,20 @@
+# Python
 __pycache__/
 *.py[cod]
-.DS_Store
 .venv/
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Build products
+/build/
+/dist/
 /agent
+
+# Local telemetry and macOS files
+.DS_Store
 *.csv
 *.sqlite3
 *.sqlite3-wal

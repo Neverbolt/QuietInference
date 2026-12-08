@@ -1,26 +1,17 @@
-"""Read-only, local LM Studio diagnostics. Never retains prompt or output text."""
-import json, math, os, queue, re, shutil, subprocess, threading, time
-from dataclasses import dataclass
+"""Read-only LM Studio CLI diagnostics; never retains prompt or output text."""
+
+import json
+import math
+import os
+import queue
+import re
+import shutil
+import subprocess
+import threading
+import time
 from pathlib import Path
 
-@dataclass(frozen=True)
-class Metric:
-    wall: float
-    mono: float
-    kind: str
-    rate: float | None = None
-    model: str = ''
-    tokens: int | None = None
-    seconds: float | None = None
-    ttft: float | None = None
-    output_tokens: int | None = None
-    total_seconds: float | None = None
-    task: str = ''
-    cached_tokens: int | None = None
-    requests: int | None = None
-    visible_ttft: float | None = None
-    finish_reason: str = ''
-    interval_seconds: float | None = None
+from .metrics import Metric
 
 
 def num(x, upper=1e12):
@@ -42,20 +33,26 @@ def parse(line, source, wall=None, mono=None):
         event = json.loads(line)
     except (ValueError, TypeError):
         return []
-    if not isinstance(event, dict): return []
+    if not isinstance(event, dict):
+        return []
     data = event.get('data', event)
-    if not isinstance(data, dict): return []
+    if not isinstance(data, dict):
+        return []
     wall = time.time() if wall is None else wall
     mono = time.monotonic() if mono is None else mono
     model = data.get('modelIdentifier', '')
     model = model[:300] if isinstance(model, str) else ''
     if source == 'model' and data.get('type') == 'llm.prediction.output':
         s = data.get('stats')
-        if not isinstance(s, dict): return []
-        rate = num(s.get('tokensPerSecond')); ttft = num(s.get('timeToFirstTokenSec'))
-        prompt = count(s.get('promptTokensCount')); out = count(s.get('predictedTokensCount'))
+        if not isinstance(s, dict):
+            return []
+        rate = num(s.get('tokensPerSecond'))
+        ttft = num(s.get('timeToFirstTokenSec'))
+        prompt = count(s.get('promptTokensCount'))
+        out = count(s.get('predictedTokensCount'))
         total = num(s.get('totalTimeSec'))
-        if all(v is None for v in (rate, ttft, prompt, out, total)): return []
+        if all(v is None for v in (rate, ttft, prompt, out, total)):
+            return []
         result = [Metric(wall, mono, 'reported', rate, model, prompt, None, ttft, out, total)]
         # NOT native prefill: cached tokens and non-prefill latency can distort it.
         if prompt is not None and prompt > 0 and ttft is not None and ttft >= .001:
@@ -65,26 +62,32 @@ def parse(line, source, wall=None, mono=None):
         text = data.get('message')
     elif source == 'server' and data.get('type') == 'server.log':
         text = data.get('content')
-    else: return []
-    if not isinstance(text, str): return []
+    else:
+        return []
+    if not isinstance(text, str):
+        return []
     result = []
     for match in TIMING.finditer(text):
         ms, n, rate = float(match['ms']), int(match['n']), float(match['rate'])
-        if not math.isfinite(ms) or not math.isfinite(rate) or ms <= 0 or n <= 0: continue
+        if not math.isfinite(ms) or not math.isfinite(rate) or ms <= 0 or n <= 0:
+            continue
         result.append(Metric(wall, mono, 'prefill' if match['phase'].lower().startswith('prompt') else 'decode', rate, model, n, ms/1000, task=match['task'] or ''))
     return result
 
 
 def find_lms():
     for path in (shutil.which('lms'), str(Path.home()/'.lmstudio/bin/lms'), str(Path.home()/'.cache/lm-studio/bin/lms')):
-        if path and os.path.isfile(path) and os.access(path, os.X_OK): return path
+        if path and os.path.isfile(path) and os.access(path, os.X_OK):
+            return path
     return None
 
 
 class Monitor:
     def __init__(self):
         self.q = queue.Queue(maxsize=2048)
-        self.stop = threading.Event(); self.lock = threading.Lock(); self.procs = set()
+        self.stop = threading.Event()
+        self.lock = threading.Lock()
+        self.procs = set()
         self.status = {'model':'waiting for CLI', 'runtime':'waiting for CLI'}
         self.dropped = 0
         for source in self.status.copy():
@@ -96,32 +99,45 @@ class Monitor:
             cli = find_lms()
             if not cli:
                 self.status[source] = 'lms not found (open LM Studio / run lms bootstrap)'
-                self.stop.wait(10); continue
+                self.stop.wait(10)
+                continue
             cmd = [cli,'log','stream','--source',actual,'--json']
-            if source == 'model': cmd += ['--filter','output','--stats']
-            p = None; began = time.monotonic()
+            if source == 'model':
+                cmd += ['--filter','output','--stats']
+            p = None
+            began = time.monotonic()
             try:
                 with self.lock:
-                    if self.stop.is_set(): return
+                    if self.stop.is_set():
+                        return
                     p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, encoding='utf-8', errors='replace', bufsize=1)
                     self.procs.add(p)
                 self.status[source] = f'{actual}: listening (waiting for metrics)'
                 for line in p.stdout:
-                    if self.stop.is_set(): break
+                    if self.stop.is_set():
+                        break
                     for metric in parse(line, actual):
                         self.status[source] = f'{actual}: receiving metrics'
-                        try: self.q.put_nowait(metric)
-                        except queue.Full: self.dropped += 1
-                if not self.stop.is_set(): self.status[source] = f'{actual}: disconnected; retrying'
+                        try:
+                            self.q.put_nowait(metric)
+                        except queue.Full:
+                            self.dropped += 1
+                if not self.stop.is_set():
+                    self.status[source] = f'{actual}: disconnected; retrying'
             except OSError:
                 self.status[source] = f'{actual}: could not launch; retrying'
             finally:
                 if p:
-                    if p.poll() is None: p.terminate()
-                    try: p.wait(timeout=2)
-                    except subprocess.TimeoutExpired: p.kill(); p.wait()
+                    if p.poll() is None:
+                        p.terminate()
+                    try:
+                        p.wait(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        p.kill()
+                        p.wait()
                     p.stdout.close()
-                    with self.lock: self.procs.discard(p)
+                    with self.lock:
+                        self.procs.discard(p)
             # Older versions may reject runtime; try server logs instead.
             if source == 'runtime' and actual == 'runtime' and time.monotonic()-began < 5:
                 actual = 'server'
@@ -130,8 +146,10 @@ class Monitor:
     def drain(self):
         result=[]
         for _ in range(2048):
-            try: result.append(self.q.get_nowait())
-            except queue.Empty: break
+            try:
+                result.append(self.q.get_nowait())
+            except queue.Empty:
+                break
         return result
 
     def close(self):
@@ -139,5 +157,7 @@ class Monitor:
         with self.lock:
             for p in list(self.procs):
                 if p.poll() is None:
-                    try: p.terminate()
-                    except OSError: pass
+                    try:
+                        p.terminate()
+                    except OSError:
+                        pass
