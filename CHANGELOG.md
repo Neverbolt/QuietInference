@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased — AGX diagnostics
+
+- Do not flag normal driver target fluctuations as external writes before a custom cap has been applied.
+- Preserve the original GPU failure in the GUI and Terminal.
+- Add a read-only IOKit probe for dynamic power targets; retain existing native write and recovery safeguards.
+
 ## 0.3.1 — Project organization
 
 - Adopt a standard `src/` Python package, editable installation and console entry point.

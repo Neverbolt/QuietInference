@@ -69,3 +69,7 @@ This project uses an **undocumented Apple GPU driver interface**. It is not a si
 If restoration fails, close QuietInference and run `./scripts/Recover.command`. If recovery also fails, stop inference and restart the Mac. See the [recovery details](docs/user-guide.md#recovery--security).
 
 [User guide](docs/user-guide.md) · [Architecture](docs/architecture.md) · [Changelog](CHANGELOG.md)
+
+## GPU target diagnostics
+
+If the driver-reported GPU target changes during monitor-only operation, QuietInference does not treat that as a custom-cap conflict. The existing native write/recovery checks still require a stable pre-write baseline; a fluctuating target may prevent applying a custom cap. Run `./scripts/Inspect.command` with QuietInference closed to sample selected AGX properties directly through IOKit. The probe is read-only and does not request administrator privileges. Raw values are not proof of an enforceable power cap.

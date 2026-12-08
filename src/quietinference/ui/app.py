@@ -2,6 +2,7 @@
 
 import csv
 import math
+import sys
 import time
 from collections import deque
 import tkinter as tk
@@ -29,6 +30,7 @@ class App:
         self.last_get=0
         self.closed=False
         self.failed=False
+        self.last_fault=None
         self.external=False
         self.demo_rpm=0
         self.demo_temp=44
@@ -115,15 +117,19 @@ class App:
         root.after(200,self.tick)
     def write(self,watts):
         if self.failed:
-            raise RuntimeError('GPU helper failed; restart after recovery')
+            raise RuntimeError('GPU helper failed; restart after recovery. Original error: '+(self.last_fault or 'unknown'))
         if self.external:
             raise RuntimeError('GPU cap changed externally; restore or restart before controlling again')
+        if not self.custom and abs(self.agent.cap-self.agent.original)>.0005:
+            raise RuntimeError(f'Driver target has changed from {self.agent.original:g} W to {self.agent.cap:g} W. A stable restoration baseline is not established; no write attempted. Run scripts/Inspect.command.')
         n=round(watts*1000)
         if not 1000<=n<=round(self.agent.original*1000):
             raise ValueError('Limit must be between 1 W and the session baseline')
         try:
             result=self.agent.command('SET '+str(n))
-        except Exception:
+        except Exception as exc:
+            self.last_fault=str(exc)
+            print('QuietInference GPU write failed:', self.last_fault, file=sys.stderr, flush=True)
             self.failed=True
             self.mode='Fault'
             self.ctrl=None
@@ -174,6 +180,8 @@ class App:
             self.external=False
             self.status.set('Original GPU cap restored · monitor only')
         except Exception as e:
+            self.last_fault=str(e)
+            print('QuietInference restore failed:', self.last_fault, file=sys.stderr, flush=True)
             self.failed=True
             self.mode='Fault'
             self.status.set(str(e))
@@ -196,11 +204,15 @@ class App:
                 before=self.agent.cap
                 cap=self.agent.command('GET')
                 self.last_get=now
-                if abs(cap-before)>.0005:
+                if self.custom and abs(cap-before)>.0005:
                     self.ctrl=None
                     self.external=True
                     self.mode='Monitor'
-                    self.status.set('GPU cap changed externally · adaptive stopped; restore or restart before controlling again')
+                    self.status.set(f'GPU target changed after custom write ({before:g} → {cap:g} W) · adaptive stopped; restore or restart')
+                elif not self.custom and abs(cap-self.agent.original)>.0005:
+                    self.status.set(f'Monitor only · system target varies ({self.agent.original:g} → {cap:g} W); write baseline not verified')
+                elif not self.custom and self.mode=='Monitor':
+                    self.status.set('Monitor only · no changes made')
             if item:
                 stamp,(fans,sample)=item
                 if now-stamp<=6:
@@ -229,6 +241,8 @@ class App:
             self.tiles['cap'].config(text='—' if self.failed else f'{self.agent.cap:g}'+('' if self.custom and not self.external else ' *'))
         except Exception as e:
             self.ctrl=None
+            self.last_fault=str(e)
+            print('QuietInference controller stopped:', self.last_fault, file=sys.stderr, flush=True)
             self.failed=True
             self.mode='Fault'
             self.status.set('Controller stopped · '+str(e)+' · quit and recover')
