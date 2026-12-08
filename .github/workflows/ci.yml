@@ -1,0 +1,43 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  python-tests:
+    name: Python tests (${{ matrix.os }})
+    strategy:
+      matrix:
+        os: [ubuntu-22.04, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install system Python and Tk
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y python3-venv python3-tk xvfb xauth
+      - name: Install package
+        run: |
+          python3 -m venv .venv
+          .venv/bin/python -m pip install .
+      - name: Unit tests and simulated GUI
+        run: xvfb-run -a .venv/bin/python -m unittest discover -s tests -v
+      - name: Check launch scripts
+        run: |
+          for script in scripts/*.command; do bash -n "$script"; done
+      - name: Check entry point
+        run: .venv/bin/quietinference --version
+
+  native-build:
+    name: Compile native helper (no hardware writes)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build helper
+        run: |
+          mkdir -p build
+          xcrun clang -O2 -Wall -Wextra -framework IOKit -framework CoreFoundation native/agent.c -o build/agent
